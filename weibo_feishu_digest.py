@@ -6,8 +6,8 @@ Fetch the recent posts of a Sina Weibo user (default: wu2198 / uid 1216826604),
 keep the ones published in the last N hours (default 24), summarize the
 stock-related content and push the digest to a Feishu (Lark) custom-bot webhook.
 
-Designed to be run once a day at 12:00 by Windows Task Scheduler, so each run
-covers "yesterday noon -> today noon".
+Designed to be run once a day at 09:00 by Windows Task Scheduler, so each run
+covers "yesterday 9am -> today 9am".
 
 Standard library only - no `pip install` required.
 
@@ -113,6 +113,9 @@ class Config:
     timeout: int = 25
     weibo_cookie: str = ""
     backend: str = "auto"           # auto | mobile | pc
+    auto_refresh_cookie: bool = True
+    cookie_refresh_days: float = 10.0   # renew once fewer than N days remain
+    cookie_warn_days: float = 5.0       # ping Feishu if renewal is impossible
 
     stock_filter: bool = True
     stock_threshold: float = 1.0
@@ -145,6 +148,9 @@ class Config:
         cfg.timeout = int(_float(_env("HTTP_TIMEOUT"), cfg.timeout))
         cfg.weibo_cookie = _env("WEIBO_COOKIE", cfg.weibo_cookie)
         cfg.backend = (_env("WEIBO_BACKEND", cfg.backend) or "auto").lower()
+        cfg.auto_refresh_cookie = _env_bool("AUTO_REFRESH_COOKIE", cfg.auto_refresh_cookie)
+        cfg.cookie_refresh_days = _float(_env("COOKIE_REFRESH_DAYS"), cfg.cookie_refresh_days)
+        cfg.cookie_warn_days = _float(_env("COOKIE_WARN_DAYS"), cfg.cookie_warn_days)
 
         cfg.stock_filter = _env_bool("STOCK_FILTER", cfg.stock_filter)
         cfg.stock_threshold = _float(_env("STOCK_THRESHOLD"), cfg.stock_threshold)
@@ -1381,9 +1387,18 @@ def run(cfg: Config) -> int:
     window = "{} ~ {}".format(since.strftime("%Y-%m-%d %H:%M"), now.strftime("%Y-%m-%d %H:%M"))
     LOG.info("time window (Beijing): %s", window)
 
+    maintain_cookie(cfg)
+
     try:
         posts, backend = fetch_posts(cfg, since)
     except HttpError as exc:
+        if try_refresh_cookie(cfg, "抓取失败后重试"):
+            try:
+                posts, backend = fetch_posts(cfg, since)
+            except HttpError as retry_exc:
+                exc = retry_exc
+            else:
+                return _run_with_posts(cfg, posts, backend, now, since, window)
         LOG.error("failed to fetch Weibo posts: %s", exc)
         if not cfg.dry_run and cfg.feishu_webhook:
             try:
@@ -1401,6 +1416,17 @@ def run(cfg: Config) -> int:
                 LOG.error("could not report the failure to Feishu: %s", send_exc)
         return 2
 
+    return _run_with_posts(cfg, posts, backend, now, since, window)
+
+
+def _run_with_posts(
+    cfg: Config,
+    posts: List[Post],
+    backend: str,
+    now: datetime,
+    since: datetime,
+    window: str,
+) -> int:
     state = load_state(cfg.state_file) if cfg.dedupe else {"sent_ids": []}
     already_sent = set(state.get("sent_ids", []))
 
@@ -1498,6 +1524,177 @@ def update_dotenv(path: str, key: str, value: str) -> None:
         handle.write("\n".join(lines))
 
 
+def persist_cookie(cfg: Config, cookie: str) -> None:
+    """Store a freshly obtained cookie in memory and in ``.env``."""
+    cfg.weibo_cookie = cookie
+    update_dotenv(os.path.join(BASE_DIR, ".env"), "WEIBO_COOKIE", cookie)
+
+
+def try_refresh_cookie(cfg: Config, reason: str) -> bool:
+    """Best-effort headless cookie renewal. Never raises."""
+    if not cfg.auto_refresh_cookie:
+        return False
+    try:
+        import weibo_cookie_refresh as wcr
+    except Exception as exc:  # noqa: BLE001
+        LOG.debug("cookie refresh module unavailable: %s", exc)
+        return False
+    if not (wcr.playwright_available() and wcr.profile_exists()):
+        return False
+
+    LOG.info("refreshing the Weibo cookie from the browser profile (%s)", reason)
+    try:
+        cookie = wcr.refresh_cookie(cfg.uid, headless=True, timeout_ms=cfg.timeout * 1000)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("automatic cookie refresh failed: %s", exc)
+        return False
+    persist_cookie(cfg, cookie)
+    LOG.info("cookie refreshed - %s", wcr.expiry_note(cookie))
+    return True
+
+
+def maintain_cookie(cfg: Config) -> None:
+    """Renew the cookie before it lapses, and warn when that is impossible."""
+    try:
+        import weibo_cookie_refresh as wcr
+    except Exception:  # noqa: BLE001
+        return
+
+    if not cfg.weibo_cookie:
+        try_refresh_cookie(cfg, "尚未配置 Cookie")
+        return
+
+    left = wcr.days_left(cfg.weibo_cookie)
+    if left is None:
+        return
+    if left > cfg.cookie_refresh_days:
+        LOG.debug("cookie still valid for %.1f days", left)
+        return
+
+    LOG.info("cookie expires in %.1f days, renewing", left)
+    if try_refresh_cookie(cfg, "临近过期"):
+        return
+
+    if left <= cfg.cookie_warn_days and not cfg.dry_run and cfg.feishu_webhook:
+        _warn_cookie_expiry(cfg, left)
+
+
+def _warn_cookie_expiry(cfg: Config, left: float) -> None:
+    import weibo_cookie_refresh as wcr
+
+    how = (
+        "自动续期不可用，请手动更新：\n"
+        "  python weibo_feishu_digest.py --set-cookie\n\n"
+        "想要一劳永逸（不再手动贴 Cookie），执行一次：\n"
+        "  pip install playwright\n"
+        "  python -m playwright install chromium\n"
+        "  python weibo_feishu_digest.py --login"
+    )
+    try:
+        send_to_feishu(
+            cfg.feishu_webhook,
+            build_text_message(
+                "⚠️ 微博 Cookie 即将过期",
+                "{}\n\n{}".format(wcr.expiry_note(cfg.weibo_cookie), how),
+                "剩余 {:.1f} 天".format(left),
+            ),
+            secret=cfg.feishu_secret,
+            timeout=cfg.timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("could not send the cookie expiry warning: %s", exc)
+
+
+def cmd_login(cfg: Config) -> int:
+    """One-off interactive login into the script's own browser profile."""
+    ensure_utf8_stdout()
+    try:
+        import weibo_cookie_refresh as wcr
+    except Exception as exc:  # noqa: BLE001
+        print("无法加载 weibo_cookie_refresh 模块：{}".format(exc))
+        return 1
+
+    # If a working cookie already exists, adopt it into the profile silently -
+    # no login window, no QR code.
+    if cfg.weibo_cookie and not wcr.profile_exists():
+        print("检测到现有 Cookie，正在用它初始化专用浏览器配置（无需扫码）…")
+        try:
+            cookie = wcr.seed_profile(cfg.uid, cfg.weibo_cookie, timeout_ms=cfg.timeout * 1000)
+        except Exception as exc:  # noqa: BLE001
+            print("自动初始化失败（{}），改为打开浏览器手动登录。\n".format(exc))
+        else:
+            persist_cookie(cfg, cookie)
+            print("初始化成功。{}".format(wcr.expiry_note(cookie)))
+            print("正在验证配置能否持久保存登录状态…")
+            try:
+                verified = wcr.refresh_cookie(cfg.uid, headless=True, timeout_ms=cfg.timeout * 1000)
+            except Exception as exc:  # noqa: BLE001
+                print("验证失败（{}）。请改用手动登录：--login（先删除 {}）".format(exc, wcr.PROFILE_DIR))
+                return 2
+            persist_cookie(cfg, verified)
+            print("验证通过，浏览器配置保存在 {}".format(wcr.PROFILE_DIR))
+            print("之后每天的定时任务会自动续期，无需再手动操作。")
+            return 0
+
+    try:
+        cookie = wcr.interactive_login(cfg.uid)
+    except wcr.RefreshError as exc:
+        print("\n登录失败：{}".format(exc))
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        print("\n登录出错：{}: {}".format(type(exc).__name__, exc))
+        return 2
+
+    persist_cookie(cfg, cookie)
+    print("已写入 {}".format(os.path.join(BASE_DIR, ".env")))
+    print(wcr.expiry_note(cookie))
+    print("\n浏览器配置保存在 {}".format(wcr.PROFILE_DIR))
+    print("之后每天的定时任务会自动续期，无需再手动操作。")
+    return 0
+
+
+def cmd_refresh_cookie(cfg: Config) -> int:
+    """Headless renewal, the same path the daily job uses."""
+    ensure_utf8_stdout()
+    try:
+        import weibo_cookie_refresh as wcr
+    except Exception as exc:  # noqa: BLE001
+        print("无法加载 weibo_cookie_refresh 模块：{}".format(exc))
+        return 1
+
+    print("旧 Cookie：{}".format(wcr.expiry_note(cfg.weibo_cookie) if cfg.weibo_cookie else "未配置"))
+    try:
+        cookie = wcr.refresh_cookie(cfg.uid, headless=True, timeout_ms=cfg.timeout * 1000)
+    except wcr.RefreshError as exc:
+        print("\n刷新失败：{}".format(exc))
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        print("\n刷新出错：{}: {}".format(type(exc).__name__, exc))
+        return 2
+
+    persist_cookie(cfg, cookie)
+    print("刷新成功。新 Cookie：{}".format(wcr.expiry_note(cookie)))
+    return 0
+
+
+def _print_cookie_health(cfg: Config) -> None:
+    try:
+        import weibo_cookie_refresh as wcr
+    except Exception:  # noqa: BLE001
+        return
+    if cfg.weibo_cookie:
+        print("Cookie 有效期: {}".format(wcr.expiry_note(cfg.weibo_cookie)))
+    has_pw = wcr.playwright_available()
+    has_profile = wcr.profile_exists()
+    if has_pw and has_profile:
+        status = "已启用（每次运行自动续期，无需手动贴 Cookie）"
+    elif has_pw:
+        status = "playwright 已装，但还没登录 → 运行一次 --login"
+    else:
+        status = "未启用 → pip install playwright && python -m playwright install chromium && --login"
+    print("自动续期    : {}".format(status if cfg.auto_refresh_cookie else "已被 AUTO_REFRESH_COOKIE=false 关闭"))
+
+
 def check_weibo(cfg: Config) -> List[Tuple[str, bool, str]]:
     """Probe every configured backend; return (name, ok, detail) per backend."""
     results: List[Tuple[str, bool, str]] = []
@@ -1519,6 +1716,7 @@ def cmd_check(cfg: Config) -> int:
     print("时间窗口    : 最近 {} 小时".format(_fmt_hours(cfg.hours)))
     print("Cookie      : {}".format("已配置 ({} 字符)".format(len(cfg.weibo_cookie))
                                     if cfg.weibo_cookie else "未配置 ← 时间线抓取需要它"))
+    _print_cookie_health(cfg)
     print("飞书 Webhook: {}".format("已配置" if cfg.feishu_webhook else "未配置"))
     print("摘要引擎    : {}{}".format(
         cfg.summarizer, "（已配置 LLM_API_KEY）" if cfg.llm_api_key else "（无 LLM_API_KEY，用关键词摘要）"))
@@ -1580,7 +1778,7 @@ def cmd_test_feishu(cfg: Config) -> int:
         "**这是一条连通性测试消息**\n\n"
         "• 收到本条即表示飞书推送链路正常\n"
         "• 监控对象：[@{} 微博主页](https://weibo.com/u/{})\n"
-        "• 计划：每天 12:00 汇总最近 {} 小时的股市相关内容"
+        "• 计划：每天 09:00 汇总最近 {} 小时的股市相关内容"
     ).format(cfg.screen_name, cfg.uid, _fmt_hours(cfg.hours))
     payload = (
         build_card("🔧 微博股市摘要 · 连通性测试", body, "来自 social-media-analysis 部署自检")
@@ -1629,6 +1827,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true", help="Print the digest instead of sending it")
     parser.add_argument("--check", action="store_true", help="Verify configuration and Weibo access, then exit")
     parser.add_argument("--set-cookie", action="store_true", help="Paste a Weibo cookie, validate it and save it to .env")
+    parser.add_argument("--login", action="store_true", help="Log in once in a browser window; the cookie then renews itself")
+    parser.add_argument("--refresh-cookie", action="store_true", help="Renew the cookie headlessly from the saved browser profile")
+    parser.add_argument("--no-auto-refresh", action="store_true", help="Do not renew the cookie automatically during a run")
     parser.add_argument("--test-feishu", action="store_true", help="Send a connectivity test message to Feishu and exit")
     parser.add_argument("--log-file", help="Also append logs to this file")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
@@ -1681,6 +1882,8 @@ def apply_args(cfg: Config, args: argparse.Namespace) -> Config:
         cfg.stock_filter = False
     if args.no_dedupe:
         cfg.dedupe = False
+    if args.no_auto_refresh:
+        cfg.auto_refresh_cookie = False
     if args.no_card:
         cfg.feishu_use_card = False
     if args.quiet_when_empty:
@@ -1716,6 +1919,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.set_cookie:
         return cmd_set_cookie(cfg)
+    if args.login:
+        return cmd_login(cfg)
+    if args.refresh_cookie:
+        return cmd_refresh_cookie(cfg)
     if args.check:
         return cmd_check(cfg)
     if args.test_feishu:

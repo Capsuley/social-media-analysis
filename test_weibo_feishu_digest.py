@@ -21,6 +21,7 @@ import unittest
 from datetime import datetime, timedelta
 
 import weibo_feishu_digest as wd
+import weibo_cookie_refresh as wcr
 
 
 NOW = datetime(2026, 8, 4, 12, 0, 0, tzinfo=wd.CST)
@@ -489,6 +490,7 @@ class TestRunPipeline(unittest.TestCase):
     def setUp(self):
         self._orig_fetch = wd.fetch_posts
         self._orig_send = wd.send_to_feishu
+        self._orig_maintain = wd.maintain_cookie
         self.sent = []
 
         def fake_send(url, payload, secret="", timeout=20):
@@ -496,10 +498,17 @@ class TestRunPipeline(unittest.TestCase):
             return {"code": 0, "msg": "success"}
 
         wd.send_to_feishu = fake_send
+        # Cookie maintenance drives a real browser - keep the suite offline.
+        self._orig_maintain = wd.maintain_cookie
+        self._orig_try = wd.try_refresh_cookie
+        wd.maintain_cookie = lambda cfg: None
+        wd.try_refresh_cookie = lambda cfg, reason: False
 
     def tearDown(self):
         wd.fetch_posts = self._orig_fetch
         wd.send_to_feishu = self._orig_send
+        wd.maintain_cookie = self._orig_maintain
+        wd.try_refresh_cookie = self._orig_try
 
     def _cfg(self, **kwargs):
         base = dict(
@@ -537,6 +546,52 @@ class TestRunPipeline(unittest.TestCase):
         self.assertIn("wu2198", blob)
         self.assertIn("stub", blob)
         self.assertIn("不构成投资建议", blob)
+
+    def test_run_maintains_the_cookie_before_fetching(self):
+        order = []
+        wd.maintain_cookie = lambda cfg: order.append("maintain")
+
+        def fake_fetch(cfg, since):
+            order.append("fetch")
+            return [self._post("大盘反弹涨停", pid="9", minutes_ago=10)], "stub"
+
+        wd.fetch_posts = fake_fetch
+        self.assertEqual(wd.run(self._cfg()), 0)
+        self.assertEqual(order, ["maintain", "fetch"])
+
+    def test_fetch_failure_retries_once_after_a_cookie_refresh(self):
+        self._orig_try = wd.try_refresh_cookie
+        self.addCleanup(setattr, wd, "try_refresh_cookie", self._orig_try)
+
+        attempts = []
+
+        def fake_fetch(cfg, since):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise wd.HttpError("cookie expired")
+            return [self._post("大盘反弹涨停", pid="7", minutes_ago=10)], "stub"
+
+        wd.fetch_posts = fake_fetch
+        wd.try_refresh_cookie = lambda cfg, reason: True
+
+        self.assertEqual(wd.run(self._cfg()), 0)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_fetch_failure_reports_when_refresh_is_unavailable(self):
+        self._orig_try = wd.try_refresh_cookie
+        self.addCleanup(setattr, wd, "try_refresh_cookie", self._orig_try)
+
+        def fake_fetch(cfg, since):
+            raise wd.HttpError("cookie expired")
+
+        wd.fetch_posts = fake_fetch
+        wd.try_refresh_cookie = lambda cfg, reason: False
+
+        self.assertEqual(wd.run(self._cfg()), 2)
+        self.assertEqual(len(self.sent), 1)
+        blob = json.dumps(self.sent[0][1], ensure_ascii=False)
+        self.assertIn("抓取失败", blob)
 
     def test_plain_text_mode(self):
         wd.fetch_posts = lambda cfg, since: ([self._post("大盘反弹涨停")], "stub")
@@ -635,6 +690,136 @@ class TestConfig(unittest.TestCase):
     def test_fmt_hours(self):
         self.assertEqual(wd._fmt_hours(24.0), "24")
         self.assertEqual(wd._fmt_hours(1.5), "1.5")
+
+    def test_cookie_maintenance_defaults(self):
+        cfg = wd.Config()
+        self.assertTrue(cfg.auto_refresh_cookie)
+        self.assertGreater(cfg.cookie_refresh_days, cfg.cookie_warn_days)
+
+
+class TestCookieExpiry(unittest.TestCase):
+    """Expiry decoding drives the automatic renewal, so pin it down."""
+
+    def setUp(self):
+        self.now = datetime(2026, 8, 4, 16, 0, tzinfo=wcr.CST)
+
+    def test_pairs_parses_a_real_cookie(self):
+        pairs = wcr.cookie_pairs("XSRF-TOKEN=abc; SUB=xyz; ALF=02_1788422287;")
+        self.assertEqual(pairs["XSRF-TOKEN"], "abc")
+        self.assertEqual(pairs["SUB"], "xyz")
+        self.assertEqual(pairs["ALF"], "02_1788422287")
+
+    def test_pairs_ignores_junk(self):
+        self.assertEqual(wcr.cookie_pairs(""), {})
+        self.assertEqual(wcr.cookie_pairs("garbage; ; SUB=1"), {"SUB": "1"})
+
+    def test_expiry_from_prefixed_alf(self):
+        expiry = wcr.cookie_expiry("SUB=x; ALF=02_1788422287")
+        self.assertIsNotNone(expiry)
+        self.assertEqual(expiry.strftime("%Y-%m-%d %H:%M"), "2026-09-03 15:58")
+
+    def test_expiry_from_bare_alf(self):
+        self.assertEqual(
+            wcr.cookie_expiry("ALF=1788422287"),
+            wcr.cookie_expiry("ALF=02_1788422287"),
+        )
+
+    def test_expiry_missing_alf(self):
+        self.assertIsNone(wcr.cookie_expiry("SUB=x; SUBP=y"))
+        self.assertIsNone(wcr.days_left("SUB=x"))
+
+    def test_days_left(self):
+        left = wcr.days_left("ALF=02_1788422287", now=self.now)
+        self.assertAlmostEqual(left, 30.0, delta=0.1)
+
+    def test_is_expiring(self):
+        soon = int((self.now + timedelta(days=3)).timestamp())
+        far = int((self.now + timedelta(days=40)).timestamp())
+        self.assertTrue(wcr.is_expiring("ALF=02_{}".format(soon)))
+        self.assertFalse(wcr.is_expiring("ALF=02_{}".format(far)))
+        self.assertFalse(wcr.is_expiring("SUB=no-alf"))
+
+    def test_expiry_note_is_readable(self):
+        note = wcr.expiry_note("ALF=02_1788422287", now=self.now)
+        self.assertIn("2026-09-03", note)
+        self.assertIn("30.0", note)
+        self.assertIn("未知", wcr.expiry_note("SUB=x"))
+
+    def test_expiry_note_when_already_expired(self):
+        past = int((self.now - timedelta(days=2)).timestamp())
+        self.assertIn("过期", wcr.expiry_note("ALF=02_{}".format(past), now=self.now))
+
+    def test_format_cookies_orders_and_filters(self):
+        cookies = [
+            {"name": "WBPSESS", "value": "w", "domain": ".weibo.com"},
+            {"name": "SUB", "value": "s", "domain": ".weibo.com"},
+            {"name": "junk", "value": "j", "domain": ".example.com"},
+            {"name": "ALF", "value": "a", "domain": ".weibo.com"},
+        ]
+        out = wcr._format_cookies(cookies)
+        self.assertEqual(out, "SUB=s; ALF=a; WBPSESS=w")
+        self.assertNotIn("junk", out)
+
+    def test_format_cookies_prefers_the_weibo_domain(self):
+        cookies = [
+            {"name": "SUB", "value": "sina", "domain": ".sina.com.cn"},
+            {"name": "SUB", "value": "weibo", "domain": ".weibo.com"},
+        ]
+        self.assertEqual(wcr._format_cookies(cookies), "SUB=weibo")
+
+
+class TestCookieMaintenance(unittest.TestCase):
+    """run() must renew silently and warn loudly, without ever crashing."""
+
+    def setUp(self):
+        self.calls = []
+        self._orig = wd.try_refresh_cookie
+        self._orig_warn = wd._warn_cookie_expiry
+        wd.try_refresh_cookie = lambda cfg, reason: (self.calls.append(reason) or False)
+        wd._warn_cookie_expiry = lambda cfg, left: self.calls.append("warned")
+
+    def tearDown(self):
+        wd.try_refresh_cookie = self._orig
+        wd._warn_cookie_expiry = self._orig_warn
+
+    def _cookie_in(self, days):
+        ts = int((datetime.now(wcr.CST) + timedelta(days=days)).timestamp())
+        return "SUB=x; ALF=02_{}".format(ts)
+
+    def test_fresh_cookie_is_left_alone(self):
+        cfg = wd.Config(weibo_cookie=self._cookie_in(25))
+        wd.maintain_cookie(cfg)
+        self.assertEqual(self.calls, [])
+
+    def test_expiring_cookie_triggers_refresh_then_warning(self):
+        cfg = wd.Config(weibo_cookie=self._cookie_in(3), feishu_webhook="https://x")
+        wd.maintain_cookie(cfg)
+        self.assertIn("临近过期", self.calls)
+        self.assertIn("warned", self.calls)
+
+    def test_no_warning_while_still_outside_the_warn_window(self):
+        cfg = wd.Config(weibo_cookie=self._cookie_in(8), feishu_webhook="https://x")
+        wd.maintain_cookie(cfg)
+        self.assertIn("临近过期", self.calls)
+        self.assertNotIn("warned", self.calls)
+
+    def test_dry_run_never_warns(self):
+        cfg = wd.Config(weibo_cookie=self._cookie_in(1), feishu_webhook="https://x", dry_run=True)
+        wd.maintain_cookie(cfg)
+        self.assertNotIn("warned", self.calls)
+
+    def test_missing_cookie_asks_for_a_refresh(self):
+        wd.maintain_cookie(wd.Config(weibo_cookie=""))
+        self.assertEqual(self.calls, ["尚未配置 Cookie"])
+
+    def test_undecodable_cookie_is_not_touched(self):
+        wd.maintain_cookie(wd.Config(weibo_cookie="SUB=x; no-alf-here"))
+        self.assertEqual(self.calls, [])
+
+    def test_auto_refresh_can_be_disabled(self):
+        wd.try_refresh_cookie = self._orig  # exercise the real guard
+        cfg = wd.Config(weibo_cookie=self._cookie_in(1), auto_refresh_cookie=False)
+        self.assertFalse(wd.try_refresh_cookie(cfg, "test"))
 
 
 if __name__ == "__main__":

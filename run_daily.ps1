@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Runs the Weibo -> Feishu stock digest once. Intended to be launched by
-    Windows Task Scheduler every day at 12:00.
+    Windows Task Scheduler every day at 09:00.
 
 .DESCRIPTION
     Resolves a Python interpreter, runs weibo_feishu_digest.py from this folder

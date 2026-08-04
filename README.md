@@ -4,7 +4,7 @@ Fetches the latest posts of a Sina Weibo user (default **[@wu2198 — weibo.com/
 keeps everything published in the **last 24 hours**, summarizes the **stock-related**
 content, and pushes the digest to a **Feishu (Lark) custom-bot webhook**.
 
-Built to run **once a day at 12:00**, so each run covers *yesterday noon → today noon*.
+Built to run **once a day at 09:00**, so each run covers *yesterday 9am → today 9am*.
 
 Pure Python standard library — **no `pip install` required**.
 
@@ -24,6 +24,11 @@ python weibo_feishu_digest.py --test-feishu
 # 3. REQUIRED: give it a Weibo login cookie (see §2)
 python weibo_feishu_digest.py --set-cookie
 
+# 3b. RECOMMENDED: make the cookie maintain itself, so you never repaste it
+pip install playwright
+python -m playwright install chromium
+python weibo_feishu_digest.py --login
+
 # 4. verify configuration + Weibo access
 python weibo_feishu_digest.py --check
 
@@ -33,11 +38,12 @@ python weibo_feishu_digest.py --dry-run
 # 6. real run -> posts to Feishu
 python weibo_feishu_digest.py
 
-# 7. schedule it every day at 12:00
+# 7. schedule it every day at 09:00
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install_schedule.ps1
 ```
 
-Requires **Python 3.8+** on `PATH`.
+Requires **Python 3.8+** on `PATH`. The core script is **standard library only**;
+Playwright is optional and used solely for automatic cookie renewal.
 
 ---
 
@@ -65,9 +71,54 @@ To get the cookie:
    `Cookie:` value.
 4. Paste it when `--set-cookie` asks for it.
 
-The cookie usually stays valid for weeks. When it expires the daily run exits
-with code `2` and pushes a `⚠️ 微博抓取失败` notice to Feishu — just re-run
-`--set-cookie`.
+The cookie usually stays valid for weeks. Its exact expiry is decoded from the
+`ALF` field and shown by `--check`:
+
+```
+Cookie 有效期: Cookie 有效期至 2026-09-03 15:58（剩余 30.0 天）
+```
+
+### Never paste a cookie again (recommended)
+
+Pasting a fresh cookie every month is a chore, so the tool can maintain it
+itself. It drives **its own browser profile** (`browser_profile/`, git-ignored)
+via Playwright — you authenticate once, and every later run reuses and renews
+that session headlessly.
+
+```powershell
+pip install playwright
+python -m playwright install chromium
+python weibo_feishu_digest.py --login
+```
+
+`--login` is smart about the starting point:
+
+- **A working `WEIBO_COOKIE` already in `.env`** → it seeds the profile from
+  that cookie silently, verifies the session survives a browser restart, and
+  finishes without opening a window. No QR code, no typing.
+- **No cookie, or the session is dead** → it opens a real browser window; scan
+  the QR code with the Weibo app, and it closes itself once you are in.
+
+From then on every run calls `maintain_cookie()` before fetching:
+
+| Situation | Behaviour |
+| --- | --- |
+| More than `COOKIE_REFRESH_DAYS` (10) left | nothing happens |
+| Fewer than 10 days left | headless renewal from the browser profile |
+| A fetch fails anyway | one automatic refresh, then the fetch is retried once |
+| Renewal impossible and under `COOKIE_WARN_DAYS` (5) | a `⚠️ 微博 Cookie 即将过期` card is pushed to Feishu with the exact fix |
+
+Manual controls: `--refresh-cookie` forces a headless renewal now, and
+`--no-auto-refresh` (or `AUTO_REFRESH_COOKIE=false`) disables the whole
+mechanism.
+
+> **Why not read the cookie out of Edge/Chrome?** Modern browsers encrypt their
+> cookie stores (App-Bound Encryption) precisely to stop other processes reading
+> them. That protection is worth respecting, so the tool logs in to a profile it
+> owns instead of prying into yours.
+
+Playwright is entirely optional — without it the script still runs, it just
+falls back to the manual `--set-cookie` flow and the expiry warnings.
 
 ### Two backends
 
@@ -136,14 +187,14 @@ digest instead of a natural-language one.
 
 ---
 
-## 4. Scheduling (daily at 12:00)
+## 4. Scheduling (daily at 09:00)
 
 ```powershell
 # install
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install_schedule.ps1
 
 # custom time
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install_schedule.ps1 -Time 12:30
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install_schedule.ps1 -Time 12:00
 
 # force an interactive task (only fires while you are signed in)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install_schedule.ps1 -OnlyWhenLoggedOn
@@ -165,7 +216,7 @@ missed because the machine was off fires as soon as it comes back.
 Once registered the task lives in Windows Task Scheduler — it keeps firing after
 you close the terminal. Two things it still needs:
 
-- **The PC must be powered on and awake at 12:00.** `WakeToRun` is off; a missed
+- **The PC must be powered on and awake at 09:00.** `WakeToRun` is off; a missed
   run is caught up on the next wake.
 - **Logon type.** The installer first tries an `S4U` principal (fires even when
   you are signed out). Registering `S4U` requires the *Log on as a batch job*
@@ -178,7 +229,7 @@ you close the terminal. Two things it still needs:
   ```
 
 > The lookback window is **relative to the run time**, not a fixed calendar day.
-> Running at 12:00 with `--hours 24` therefore covers 12:00 yesterday → 12:00 today.
+> Running at 09:00 with `--hours 24` therefore covers 09:00 yesterday → 09:00 today.
 > `DEDUPE=true` additionally guarantees a post is never pushed twice, even if a
 > run is late or repeated.
 
@@ -206,6 +257,10 @@ python weibo_feishu_digest.py [options]
   --dry-run                 Print the digest instead of sending it
   --check                   Verify config + Weibo access, then exit
   --set-cookie              Paste a Weibo cookie, validate it, save it to .env
+  --login                   Set up self-renewing cookies (seeds from an existing
+                            cookie, or opens a browser to log in once)
+  --refresh-cookie          Renew the cookie headlessly from the saved profile
+  --no-auto-refresh         Do not renew the cookie automatically during a run
   --test-feishu             Send a connectivity test card to Feishu, then exit
   --log-file PATH           Append logs to a file
   -v, --verbose             Debug logging
@@ -220,6 +275,9 @@ Exit codes: `0` success · `1` config/unhandled error · `2` Weibo fetch failed
 ## 6. How it works
 
 ```
+cookie maintenance                  ->  renew from the browser profile when
+        |                               fewer than 10 days remain
+        v
 m.weibo.cn/api/container/getIndex   ->  paginate until older than the cutoff
    or weibo.com/ajax/statuses/mymblog    (pinned posts ignored for the stop rule)
         |                                 auto-fallback between both backends
@@ -247,12 +305,14 @@ Feishu webhook                      ->  interactive card, auto-chunked,
 
 | File | Purpose |
 | --- | --- |
-| `weibo_feishu_digest.py` | The whole pipeline (single self-contained script). |
+| `weibo_feishu_digest.py` | The whole pipeline (single self-contained script, stdlib only). |
+| `weibo_cookie_refresh.py` | Optional cookie auto-renewal (expiry decoding + Playwright profile). |
 | `test_weibo_feishu_digest.py` | Offline unit tests (`python -m unittest test_weibo_feishu_digest -v`). |
 | `run_daily.ps1` | Wrapper used by Task Scheduler; handles logging + UTF-8. |
-| `install_schedule.ps1` | Registers/removes the 12:00 daily task. |
+| `install_schedule.ps1` | Registers/removes the 09:00 daily task. |
 | `.env` / `.env.example` | Configuration (`.env` is git-ignored). |
 | `state.json` | Auto-created; ids already pushed, for de-duplication. |
+| `browser_profile/` | Auto-created; the automation browser's own logged-in session (git-ignored). |
 | `logs/` | Auto-created daily run logs. |
 
 ---
@@ -261,7 +321,10 @@ Feishu webhook                      ->  interactive card, auto-chunked,
 
 | Symptom | Fix |
 | --- | --- |
-| `ok=-100` / `403` from both backends | Cookie missing or expired → `python weibo_feishu_digest.py --set-cookie`. |
+| `ok=-100` / `403` from both backends | Cookie missing or expired → `--refresh-cookie`, or `--set-cookie` if you never ran `--login`. |
+| `登录状态已失效，请重新运行 --login` | The automation profile was logged out → run `--login` and scan the QR code. |
+| `--login` says playwright is missing | `pip install playwright && python -m playwright install chromium`. |
+| Cookie keeps expiring monthly | You are still on the manual flow — run `--login` once to enable self-renewal. |
 | `Feishu rejected the message (code=19024)` | Signature required — set `FEISHU_WEBHOOK_SECRET`. |
 | `code=19021` / keyword error | Bot uses keyword security; keep `微博`/`股市`/`摘要` in the title. |
 | Nothing is sent | Nothing new in the window, or already de-duped. Try `--no-dedupe --dry-run`. |

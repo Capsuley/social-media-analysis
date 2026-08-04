@@ -1,0 +1,11 @@
+# Optional dependency.
+#
+# The digest pipeline itself needs nothing but the Python standard library.
+# Playwright is only used by weibo_cookie_refresh.py to keep the Weibo session
+# alive automatically, so you never have to paste a cookie by hand again:
+#
+#   pip install -r requirements-optional.txt
+#   python -m playwright install chromium
+#   python weibo_feishu_digest.py --login
+#
+playwright>=1.40

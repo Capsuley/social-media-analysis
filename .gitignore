@@ -6,6 +6,9 @@ state.json
 logs/
 *.log
 
+# --- automation browser profile (contains a live Weibo session) -------------
+browser_profile/
+
 # --- python -----------------------------------------------------------------
 __pycache__/
 *.py[cod]

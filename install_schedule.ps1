@@ -1,28 +1,28 @@
 <#
 .SYNOPSIS
     Registers (or removes) the Windows Scheduled Task that runs the Weibo ->
-    Feishu stock digest every day at 12:00 local time.
+    Feishu stock digest every day at 09:00 local time.
 
 .EXAMPLE
-    # install with the default 12:00 trigger
+    # install with the default 09:00 trigger
     powershell -NoProfile -ExecutionPolicy Bypass -File .\install_schedule.ps1
 
     # different time
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\install_schedule.ps1 -Time 12:30
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\install_schedule.ps1 -Time 12:00
 
     # remove
     powershell -NoProfile -ExecutionPolicy Bypass -File .\install_schedule.ps1 -Uninstall
 
 .NOTES
     Run this from a normal (non-elevated) PowerShell. By default the task is
-    registered with an S4U principal so it fires at 12:00 even when you are
+    registered with an S4U principal so it fires at 09:00 even when you are
     signed out (the PC still has to be powered on and awake). Pass
     -OnlyWhenLoggedOn to fall back to an interactive principal.
 #>
 [CmdletBinding()]
 param(
     [string]$TaskName = 'WeiboStockDigest',
-    [string]$Time = '12:00',
+    [string]$Time = '09:00',
     [switch]$OnlyWhenLoggedOn,
     [switch]$Uninstall
 )
@@ -49,7 +49,7 @@ if (-not (Test-Path -LiteralPath $runner)) {
 try {
     $triggerAt = [datetime]::ParseExact($Time, 'HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
 } catch {
-    throw "Invalid -Time value '$Time'. Use 24h HH:mm, e.g. 12:00."
+    throw "Invalid -Time value '$Time'. Use 24h HH:mm, e.g. 09:00."
 }
 
 $action = New-ScheduledTaskAction `
