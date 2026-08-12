@@ -108,9 +108,11 @@ From then on every run calls `maintain_cookie()` before fetching:
 | A fetch fails anyway | one automatic refresh, then the fetch is retried once |
 | Renewal impossible and under `COOKIE_WARN_DAYS` (5) | a `⚠️ 微博 Cookie 即将过期` card is pushed to Feishu with the exact fix |
 
-Manual controls: `--refresh-cookie` forces a headless renewal now, and
-`--no-auto-refresh` (or `AUTO_REFRESH_COOKIE=false`) disables the whole
-mechanism.
+Manual controls: `--refresh-cookie` forces a headless renewal now.
+`--no-auto-refresh` (or `AUTO_REFRESH_COOKIE=false`) disables browser renewal,
+but the Feishu expiry reminder remains active. Once the cookie has
+`COOKIE_WARN_DAYS` (default 5) or less remaining, each daily run sends a
+`⚠️ 微博 Cookie 即将过期` message until the cookie is replaced.
 
 > **Why not read the cookie out of Edge/Chrome?** Modern browsers encrypt their
 > cookie stores (App-Bound Encryption) precisely to stop other processes reading
@@ -154,6 +156,13 @@ DIGEST_HOURS=24
 ### Weibo cookie
 
 See **§2** — this is required, and `--set-cookie` is the easiest way to set it.
+
+For scheduled runs, a persistent Windows `WEIBO_COOKIE` environment variable
+takes precedence over the value in `.env`. `run_daily.ps1` reloads the current
+User-level value (then Machine-level value) every time it starts, so replacing
+the cookie in Windows takes effect on the next daily run without reinstalling
+the task or restarting Task Scheduler. The cookie value is never written to the
+log.
 
 ### Summarization engine
 
@@ -209,9 +218,16 @@ Get-ScheduledTask -TaskName WeiboStockDigest | Get-ScheduledTaskInfo
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install_schedule.ps1 -Uninstall
 ```
 
-The task runs `run_daily.ps1`, which calls the script with `--hours 24` and
-appends to `logs\digest-YYYY-MM-DD.log`. `-StartWhenAvailable` is set, so a run
-missed because the machine was off fires as soon as it comes back.
+The task runs `run_daily.ps1`, which normally calls the script with `--hours 24`
+and appends to `logs\digest-YYYY-MM-DD.log`. Before each run, the wrapper:
+
+- Reloads the latest persistent Windows `WEIBO_COOKIE`.
+- Reads `state.json`; if the previous successful delivery is older than 24
+  hours, expands the lookback window to backfill the missed period. Existing
+  post IDs are still de-duplicated.
+
+`-StartWhenAvailable` is set, so a run missed because the machine was off fires
+as soon as it comes back.
 
 Once registered the task lives in Windows Task Scheduler — it keeps firing after
 you close the terminal. Two things it still needs:

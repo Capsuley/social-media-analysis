@@ -335,6 +335,49 @@ class TestFeishuHelpers(unittest.TestCase):
         self.assertEqual(payload["msg_type"], "text")
         self.assertIn("正文", payload["content"]["text"])
 
+    def test_send_to_feishu_retries_frequency_limit(self):
+        original_post = wd.http_post_json
+        original_sleep = wd.time.sleep
+        responses = iter(
+            [
+                {"code": 11232, "msg": "frequency limited"},
+                {"code": 0, "msg": "success"},
+            ]
+        )
+        sleeps = []
+        wd.http_post_json = lambda *args, **kwargs: next(responses)
+        wd.time.sleep = sleeps.append
+        try:
+            result = wd.send_to_feishu("https://example.invalid/hook", {"msg_type": "text"})
+        finally:
+            wd.http_post_json = original_post
+            wd.time.sleep = original_sleep
+
+        self.assertEqual(result["code"], 0)
+        self.assertEqual(sleeps, [30.0])
+
+    def test_send_to_feishu_does_not_retry_other_rejections(self):
+        original_post = wd.http_post_json
+        original_sleep = wd.time.sleep
+        calls = []
+        sleeps = []
+
+        def fake_post(*args, **kwargs):
+            calls.append((args, kwargs))
+            return {"code": 19001, "msg": "invalid signature"}
+
+        wd.http_post_json = fake_post
+        wd.time.sleep = sleeps.append
+        try:
+            with self.assertRaisesRegex(RuntimeError, "code=19001"):
+                wd.send_to_feishu("https://example.invalid/hook", {"msg_type": "text"})
+        finally:
+            wd.http_post_json = original_post
+            wd.time.sleep = original_sleep
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sleeps, [])
+
 
 class TestCookieValue(unittest.TestCase):
     def test_reads_named_cookie(self):
@@ -820,6 +863,16 @@ class TestCookieMaintenance(unittest.TestCase):
         wd.try_refresh_cookie = self._orig  # exercise the real guard
         cfg = wd.Config(weibo_cookie=self._cookie_in(1), auto_refresh_cookie=False)
         self.assertFalse(wd.try_refresh_cookie(cfg, "test"))
+
+    def test_expiry_warning_stays_enabled_when_auto_refresh_is_disabled(self):
+        wd.try_refresh_cookie = self._orig  # exercise the real guard
+        cfg = wd.Config(
+            weibo_cookie=self._cookie_in(1),
+            auto_refresh_cookie=False,
+            feishu_webhook="https://x",
+        )
+        wd.maintain_cookie(cfg)
+        self.assertEqual(self.calls, ["warned"])
 
 
 if __name__ == "__main__":

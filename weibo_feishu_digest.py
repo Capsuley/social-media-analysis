@@ -1311,21 +1311,34 @@ def send_to_feishu(
 ) -> Dict[str, Any]:
     if not webhook:
         raise RuntimeError("FEISHU_WEBHOOK_URL is not configured")
-    body = dict(payload)
-    if secret:
-        timestamp = str(int(time.time()))
-        body["timestamp"] = timestamp
-        body["sign"] = feishu_sign(secret, timestamp)
+    attempts = 4
+    for attempt in range(1, attempts + 1):
+        body = dict(payload)
+        if secret:
+            timestamp = str(int(time.time()))
+            body["timestamp"] = timestamp
+            body["sign"] = feishu_sign(secret, timestamp)
 
-    data = http_post_json(webhook, body, timeout=timeout, retries=3)
-    if not isinstance(data, dict):
-        raise RuntimeError("unexpected Feishu response: {}".format(data))
-    code = data.get("code", data.get("StatusCode", data.get("statusCode")))
-    if code not in (0, "0", None):
+        data = http_post_json(webhook, body, timeout=timeout, retries=3)
+        if not isinstance(data, dict):
+            raise RuntimeError("unexpected Feishu response: {}".format(data))
+        code = data.get("code", data.get("StatusCode", data.get("statusCode")))
+        if code in (0, "0", None):
+            return data
+        if code in (11232, "11232") and attempt < attempts:
+            sleep_for = 30.0 * (2 ** (attempt - 1))
+            LOG.warning(
+                "Feishu frequency limited the message; retrying %s/%s in %.0fs",
+                attempt,
+                attempts,
+                sleep_for,
+            )
+            time.sleep(sleep_for)
+            continue
         raise RuntimeError(
             "Feishu rejected the message (code={}, msg={})".format(code, data.get("msg") or data.get("StatusMessage"))
         )
-    return data
+    raise AssertionError("unreachable")
 
 
 def publish_digest(cfg: Config, title: str, body: str, footer: str) -> None:
@@ -1571,9 +1584,12 @@ def maintain_cookie(cfg: Config) -> None:
         LOG.debug("cookie still valid for %.1f days", left)
         return
 
-    LOG.info("cookie expires in %.1f days, renewing", left)
-    if try_refresh_cookie(cfg, "临近过期"):
-        return
+    if cfg.auto_refresh_cookie:
+        LOG.info("cookie expires in %.1f days, renewing", left)
+        if try_refresh_cookie(cfg, "临近过期"):
+            return
+    else:
+        LOG.info("cookie expires in %.1f days; automatic renewal is disabled", left)
 
     if left <= cfg.cookie_warn_days and not cfg.dry_run and cfg.feishu_webhook:
         _warn_cookie_expiry(cfg, left)
@@ -1693,6 +1709,12 @@ def _print_cookie_health(cfg: Config) -> None:
     else:
         status = "未启用 → pip install playwright && python -m playwright install chromium && --login"
     print("自动续期    : {}".format(status if cfg.auto_refresh_cookie else "已被 AUTO_REFRESH_COOKIE=false 关闭"))
+    reminder = (
+        "已启用（剩余 {:.1f} 天以内时发送飞书提醒）".format(cfg.cookie_warn_days)
+        if cfg.feishu_webhook
+        else "未启用（未配置飞书 Webhook）"
+    )
+    print("到期提醒    : {}".format(reminder))
 
 
 def check_weibo(cfg: Config) -> List[Tuple[str, bool, str]]:
