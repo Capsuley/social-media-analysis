@@ -103,16 +103,17 @@ From then on every run calls `maintain_cookie()` before fetching:
 
 | Situation | Behaviour |
 | --- | --- |
-| More than `COOKIE_REFRESH_DAYS` (10) left | nothing happens |
-| Fewer than 10 days left | headless renewal from the browser profile |
+| `COOKIE_REFRESH_EVERY_RUN=true` *(recommended)* | visits Weibo headlessly on every daily run and saves the renewed cookie |
+| `COOKIE_REFRESH_EVERY_RUN=false` and more than `COOKIE_REFRESH_DAYS` (10) left | nothing happens |
+| `COOKIE_REFRESH_EVERY_RUN=false` and fewer than 10 days left | headless renewal from the browser profile |
 | A fetch fails anyway | one automatic refresh, then the fetch is retried once |
-| Renewal impossible and under `COOKIE_WARN_DAYS` (5) | a `⚠️ 微博 Cookie 即将过期` card is pushed to Feishu with the exact fix |
+| Any attempted renewal needs human action | the normal Feishu report is marked `需要手动操作` and includes exact recovery commands |
 
 Manual controls: `--refresh-cookie` forces a headless renewal now.
 `--no-auto-refresh` (or `AUTO_REFRESH_COOKIE=false`) disables browser renewal,
-but the Feishu expiry reminder remains active. Once the cookie has
-`COOKIE_WARN_DAYS` (default 5) or less remaining, each daily run sends a
-`⚠️ 微博 Cookie 即将过期` message until the cookie is replaced.
+but the Feishu reminder remains active. Once the cookie has `COOKIE_WARN_DAYS`
+(default 5) or less remaining, each daily report includes the required manual
+steps until the cookie is replaced.
 
 > **Why not read the cookie out of Edge/Chrome?** Modern browsers encrypt their
 > cookie stores (App-Bound Encryption) precisely to stop other processes reading
@@ -161,8 +162,11 @@ For scheduled runs, a persistent Windows `WEIBO_COOKIE` environment variable
 takes precedence over the value in `.env`. `run_daily.ps1` reloads the current
 User-level value (then Machine-level value) every time it starts, so replacing
 the cookie in Windows takes effect on the next daily run without reinstalling
-the task or restarting Task Scheduler. The cookie value is never written to the
-log.
+the task or restarting Task Scheduler. A persistent environment value is only a
+static starting cookie; it does not rotate itself. With
+`COOKIE_REFRESH_EVERY_RUN=true`, the dedicated browser profile replaces that
+value in memory before each fetch and stores the renewed cookie in `.env`. The
+cookie value is never written to the log.
 
 ### Summarization engine
 
@@ -291,8 +295,8 @@ Exit codes: `0` success · `1` config/unhandled error · `2` Weibo fetch failed
 ## 6. How it works
 
 ```
-cookie maintenance                  ->  renew from the browser profile when
-        |                               fewer than 10 days remain
+cookie maintenance                  ->  visit the dedicated browser profile on
+        |                               every run (recommended), renew + persist
         v
 m.weibo.cn/api/container/getIndex   ->  paginate until older than the cutoff
    or weibo.com/ajax/statuses/mymblog    (pinned posts ignored for the stop rule)
@@ -339,6 +343,7 @@ Feishu webhook                      ->  interactive card, auto-chunked,
 | --- | --- |
 | `ok=-100` / `403` from both backends | Cookie missing or expired → `--refresh-cookie`, or `--set-cookie` if you never ran `--login`. |
 | `登录状态已失效，请重新运行 --login` | The automation profile was logged out → run `--login` and scan the QR code. |
+| Feishu report says `需要手动操作` | Follow the commands in that report; normal digest delivery continues when fetching can still succeed. |
 | `--login` says playwright is missing | `pip install playwright && python -m playwright install chromium`. |
 | Cookie keeps expiring monthly | You are still on the manual flow — run `--login` once to enable self-renewal. |
 | `Feishu rejected the message (code=19024)` | Signature required — set `FEISHU_WEBHOOK_SECRET`. |

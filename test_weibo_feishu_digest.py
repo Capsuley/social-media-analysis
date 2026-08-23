@@ -356,6 +356,27 @@ class TestFeishuHelpers(unittest.TestCase):
         self.assertEqual(result["code"], 0)
         self.assertEqual(sleeps, [30.0])
 
+    def test_send_to_feishu_retries_chat_rate_limit(self):
+        original_post = wd.http_post_json
+        original_sleep = wd.time.sleep
+        responses = iter(
+            [
+                {"code": 11233, "msg": "chat rate limit"},
+                {"code": 0, "msg": "success"},
+            ]
+        )
+        sleeps = []
+        wd.http_post_json = lambda *args, **kwargs: next(responses)
+        wd.time.sleep = sleeps.append
+        try:
+            result = wd.send_to_feishu("https://example.invalid/hook", {"msg_type": "text"})
+        finally:
+            wd.http_post_json = original_post
+            wd.time.sleep = original_sleep
+
+        self.assertEqual(result["code"], 0)
+        self.assertEqual(sleeps, [30.0])
+
     def test_send_to_feishu_does_not_retry_other_rejections(self):
         original_post = wd.http_post_json
         original_sleep = wd.time.sleep
@@ -602,6 +623,31 @@ class TestRunPipeline(unittest.TestCase):
         self.assertEqual(wd.run(self._cfg()), 0)
         self.assertEqual(order, ["maintain", "fetch"])
 
+    def test_manual_cookie_action_is_in_the_successful_digest(self):
+        wd.maintain_cookie = lambda cfg: wd.CookieRefreshResult(
+            manual_action="运行 `python weibo_feishu_digest.py --login`"
+        )
+        wd.fetch_posts = lambda cfg, since: (
+            [self._post("大盘反弹涨停", pid="10", minutes_ago=10)],
+            "stub",
+        )
+
+        self.assertEqual(wd.run(self._cfg()), 0)
+        self.assertEqual(len(self.sent), 1)
+        blob = json.dumps(self.sent[0][1], ensure_ascii=False)
+        self.assertIn("需要手动操作", blob)
+        self.assertIn("--login", blob)
+
+    def test_manual_cookie_action_overrides_quiet_when_empty(self):
+        wd.maintain_cookie = lambda cfg: wd.CookieRefreshResult(
+            manual_action="运行 `python weibo_feishu_digest.py --login`"
+        )
+        wd.fetch_posts = lambda cfg, since: ([], "stub")
+
+        self.assertEqual(wd.run(self._cfg(notify_when_empty=False)), 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("--login", json.dumps(self.sent[0][1], ensure_ascii=False))
+
     def test_fetch_failure_retries_once_after_a_cookie_refresh(self):
         self._orig_try = wd.try_refresh_cookie
         self.addCleanup(setattr, wd, "try_refresh_cookie", self._orig_try)
@@ -635,6 +681,21 @@ class TestRunPipeline(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         blob = json.dumps(self.sent[0][1], ensure_ascii=False)
         self.assertIn("抓取失败", blob)
+
+    def test_fetch_failure_report_includes_manual_cookie_action(self):
+        def fake_fetch(cfg, since):
+            raise wd.HttpError("cookie expired")
+
+        wd.fetch_posts = fake_fetch
+        wd.try_refresh_cookie = lambda cfg, reason: wd.CookieRefreshResult(
+            manual_action="运行 `python weibo_feishu_digest.py --login`"
+        )
+
+        self.assertEqual(wd.run(self._cfg()), 2)
+        self.assertEqual(len(self.sent), 1)
+        blob = json.dumps(self.sent[0][1], ensure_ascii=False)
+        self.assertIn("需要手动操作", blob)
+        self.assertIn("--login", blob)
 
     def test_plain_text_mode(self):
         wd.fetch_posts = lambda cfg, since: ([self._post("大盘反弹涨停")], "stub")
@@ -812,18 +873,18 @@ class TestCookieExpiry(unittest.TestCase):
 
 
 class TestCookieMaintenance(unittest.TestCase):
-    """run() must renew silently and warn loudly, without ever crashing."""
+    """Cookie maintenance must return actionable status without crashing."""
 
     def setUp(self):
         self.calls = []
         self._orig = wd.try_refresh_cookie
-        self._orig_warn = wd._warn_cookie_expiry
-        wd.try_refresh_cookie = lambda cfg, reason: (self.calls.append(reason) or False)
-        wd._warn_cookie_expiry = lambda cfg, left: self.calls.append("warned")
+        wd.try_refresh_cookie = lambda cfg, reason: (
+            self.calls.append(reason)
+            or wd.CookieRefreshResult(manual_action="run --login")
+        )
 
     def tearDown(self):
         wd.try_refresh_cookie = self._orig
-        wd._warn_cookie_expiry = self._orig_warn
 
     def _cookie_in(self, days):
         ts = int((datetime.now(wcr.CST) + timedelta(days=days)).timestamp())
@@ -831,48 +892,61 @@ class TestCookieMaintenance(unittest.TestCase):
 
     def test_fresh_cookie_is_left_alone(self):
         cfg = wd.Config(weibo_cookie=self._cookie_in(25))
-        wd.maintain_cookie(cfg)
+        result = wd.maintain_cookie(cfg)
         self.assertEqual(self.calls, [])
+        self.assertFalse(result.manual_action)
 
-    def test_expiring_cookie_triggers_refresh_then_warning(self):
+    def test_every_run_mode_refreshes_a_fresh_cookie(self):
+        cfg = wd.Config(
+            weibo_cookie=self._cookie_in(25),
+            cookie_refresh_every_run=True,
+        )
+        result = wd.maintain_cookie(cfg)
+        self.assertEqual(self.calls, ["每日保活"])
+        self.assertIn("--login", result.manual_action)
+
+    def test_expiring_cookie_triggers_refresh_and_returns_manual_action(self):
         cfg = wd.Config(weibo_cookie=self._cookie_in(3), feishu_webhook="https://x")
-        wd.maintain_cookie(cfg)
+        result = wd.maintain_cookie(cfg)
         self.assertIn("临近过期", self.calls)
-        self.assertIn("warned", self.calls)
+        self.assertIn("--login", result.manual_action)
 
-    def test_no_warning_while_still_outside_the_warn_window(self):
+    def test_failed_refresh_returns_manual_action_outside_warn_window(self):
         cfg = wd.Config(weibo_cookie=self._cookie_in(8), feishu_webhook="https://x")
-        wd.maintain_cookie(cfg)
+        result = wd.maintain_cookie(cfg)
         self.assertIn("临近过期", self.calls)
-        self.assertNotIn("warned", self.calls)
+        self.assertIn("--login", result.manual_action)
 
-    def test_dry_run_never_warns(self):
+    def test_dry_run_returns_manual_action_for_console_output(self):
         cfg = wd.Config(weibo_cookie=self._cookie_in(1), feishu_webhook="https://x", dry_run=True)
-        wd.maintain_cookie(cfg)
-        self.assertNotIn("warned", self.calls)
+        result = wd.maintain_cookie(cfg)
+        self.assertIn("--login", result.manual_action)
 
     def test_missing_cookie_asks_for_a_refresh(self):
-        wd.maintain_cookie(wd.Config(weibo_cookie=""))
+        result = wd.maintain_cookie(wd.Config(weibo_cookie=""))
         self.assertEqual(self.calls, ["尚未配置 Cookie"])
+        self.assertIn("--login", result.manual_action)
 
     def test_undecodable_cookie_is_not_touched(self):
-        wd.maintain_cookie(wd.Config(weibo_cookie="SUB=x; no-alf-here"))
+        result = wd.maintain_cookie(wd.Config(weibo_cookie="SUB=x; no-alf-here"))
         self.assertEqual(self.calls, [])
+        self.assertFalse(result.manual_action)
 
     def test_auto_refresh_can_be_disabled(self):
         wd.try_refresh_cookie = self._orig  # exercise the real guard
         cfg = wd.Config(weibo_cookie=self._cookie_in(1), auto_refresh_cookie=False)
         self.assertFalse(wd.try_refresh_cookie(cfg, "test"))
+        self.assertIn("AUTO_REFRESH_COOKIE", wd.try_refresh_cookie(cfg, "test").manual_action)
 
-    def test_expiry_warning_stays_enabled_when_auto_refresh_is_disabled(self):
+    def test_manual_action_stays_enabled_when_auto_refresh_is_disabled(self):
         wd.try_refresh_cookie = self._orig  # exercise the real guard
         cfg = wd.Config(
             weibo_cookie=self._cookie_in(1),
             auto_refresh_cookie=False,
             feishu_webhook="https://x",
         )
-        wd.maintain_cookie(cfg)
-        self.assertEqual(self.calls, ["warned"])
+        result = wd.maintain_cookie(cfg)
+        self.assertIn("AUTO_REFRESH_COOKIE", result.manual_action)
 
 
 if __name__ == "__main__":
